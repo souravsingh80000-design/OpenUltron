@@ -102,7 +102,9 @@ jobs:
 
       - name: Build APK (arm64)
         working-directory: android
-        run: ../frontend/node_modules/.bin/tauri android build --apk --target aarch64
+        # Through android/package.json, like prepare.sh: Gradle's Rust build step
+        # calls the CLI back with the same `npm run tauri` command.
+        run: npm run tauri -- android build --apk --target aarch64
 
       - name: Sign APK
         working-directory: android

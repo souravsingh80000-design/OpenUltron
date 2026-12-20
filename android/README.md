@@ -41,7 +41,7 @@ Needs JDK 17, the Android SDK (`platforms;android-37.0`, `platforms;android-36` 
 ```bash
 (cd frontend && npm ci && npm run build:tauri)   # build:tauri writes frontend/dist
 bash android/scripts/prepare.sh                   # tauri android init, icons, plugin, manifest
-cd android && ../frontend/node_modules/.bin/tauri android build --apk --target aarch64
+cd android && npm run tauri -- android build --apk --target aarch64   # always via npm run (see package.json)
 ```
 
 `src-tauri/gen/` is generated and git-ignored. Edit `native/kotlin/VoicePlugin.kt` and

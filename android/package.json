@@ -1,0 +1,8 @@
+{
+  "name": "ultron-android",
+  "private": true,
+  "description": "Launches the frontend's pinned Tauri CLI for the Android shell. No dependencies of its own.",
+  "scripts": {
+    "tauri": "node ../frontend/node_modules/@tauri-apps/cli/tauri.js"
+  }
+}
