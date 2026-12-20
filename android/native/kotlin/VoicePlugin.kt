@@ -3,10 +3,13 @@ package com.ultron.mobile
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -14,6 +17,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -37,6 +41,24 @@ class SpeakArgs {
     var lang: String? = null
 }
 
+@InvokeArg
+class ControlArgs {
+    var kind: String = ""
+    var target: String = ""
+    var text: String = ""
+}
+
+@InvokeArg
+class PerformArgs {
+    var token: String = ""
+    var confirmed: Boolean = false
+}
+
+@InvokeArg
+class SettingsArgs {
+    var target: String = ""
+}
+
 /**
  * Ultron's ears and mouth on Android.
  *
@@ -53,6 +75,7 @@ class SpeakArgs {
 @TauriPlugin(
     permissions = [
         Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone"),
+        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
     ],
 )
 class VoicePlugin(private val activity: Activity) : Plugin(activity) {
@@ -95,7 +118,41 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         super.load(webView)
         main.post { initTts() }
+        WakeBus.appForeground = true
+        // Native events (wake service state, wake phrase heard) -> the page.
+        WakeBus.eventListener = { m ->
+            val o = JSObject()
+            m.forEach { (k, v) -> o.put(k, v) }
+            trigger("wake", o)
+        }
+        resumeWakeIfEnabled()
     }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        WakeBus.appForeground = true
+        resumeWakeIfEnabled()
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        WakeBus.appForeground = false
+        super.onPause(activity)
+    }
+
+    /** Background listening stays on across app restarts; it is (re)started only while the app is in front. */
+    private fun resumeWakeIfEnabled() {
+        if (!WakeBus.prefs(activity).getBoolean(WakeBus.KEY_ENABLED, false) || WakeService.running) return
+        if (getPermissionState("microphone") != PermissionState.GRANTED || !notificationsAllowed()) return
+        try {
+            WakeService.start(activity)
+        } catch (e: RuntimeException) {
+            WakeBus.publish("error", "Could not start background listening: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun notificationsAllowed(): Boolean =
+        NotificationManagerCompat.from(activity).areNotificationsEnabled() &&
+            (Build.VERSION.SDK_INT < 33 || getPermissionState("notifications") == PermissionState.GRANTED)
 
     /**
      * Create the TTS engine. Main thread. Only one engine ever exists: any
@@ -399,6 +456,167 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         pendingSpeak.keys.toList().forEach { settleSpeak(it) }
     }
 
+    // ----------------------------------------------------- background listening
+
+    @Command
+    fun wakeStart(invoke: Invoke) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            requestPermissionForAlias("microphone", invoke, "wakeMicPermission")
+            return
+        }
+        wakeNeedsNotifications(invoke)
+    }
+
+    @PermissionCallback
+    private fun wakeMicPermission(invoke: Invoke) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+            wakeNeedsNotifications(invoke)
+        } else {
+            invoke.reject("Microphone permission was denied. Allow it in Android Settings > Apps > Ultron.")
+        }
+    }
+
+    private fun wakeNeedsNotifications(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", invoke, "wakeNotificationPermission")
+            return
+        }
+        enableWake(invoke)
+    }
+
+    @PermissionCallback
+    private fun wakeNotificationPermission(invoke: Invoke) {
+        if (notificationsAllowed()) {
+            enableWake(invoke)
+        } else {
+            invoke.reject("Allow notifications for Ultron: it only listens in the background while its notification is visible.")
+        }
+    }
+
+    private fun enableWake(invoke: Invoke) {
+        if (!NotificationManagerCompat.from(activity).areNotificationsEnabled()) {
+            invoke.reject("Notifications for Ultron are turned off. Turn them on in Android Settings first.")
+            return
+        }
+        WakeBus.prefs(activity).edit().putBoolean(WakeBus.KEY_ENABLED, true).apply()
+        try {
+            WakeService.start(activity)
+        } catch (e: RuntimeException) {
+            WakeBus.prefs(activity).edit().putBoolean(WakeBus.KEY_ENABLED, false).apply()
+            invoke.reject("Android did not allow background listening: ${e.javaClass.simpleName}")
+            return
+        }
+        invoke.resolve(statusObject())
+    }
+
+    @Command
+    fun wakeStop(invoke: Invoke) {
+        WakeBus.prefs(activity).edit().putBoolean(WakeBus.KEY_ENABLED, false).apply()
+        WakeService.stop(activity)
+        invoke.resolve(statusObject())
+    }
+
+    @Command
+    fun wakeStatus(invoke: Invoke) {
+        invoke.resolve(statusObject())
+    }
+
+    /** The words said after "Ultron" in the background, once, if still fresh. */
+    @Command
+    fun wakeTakePending(invoke: Invoke) {
+        val prefs = WakeBus.prefs(activity)
+        val at = prefs.getLong(WakeBus.KEY_PENDING_AT, 0L)
+        val command = prefs.getString(WakeBus.KEY_PENDING, null)
+        prefs.edit().remove(WakeBus.KEY_PENDING).remove(WakeBus.KEY_PENDING_AT).apply()
+        val ret = JSObject()
+        if (command != null && System.currentTimeMillis() - at <= WakeBus.PENDING_TTL_MS) {
+            ret.put("pending", true)
+            ret.put("command", command)
+        } else {
+            ret.put("pending", false)
+        }
+        invoke.resolve(ret)
+    }
+
+    private fun statusObject(): JSObject {
+        val o = JSObject()
+        o.put("enabled", WakeBus.prefs(activity).getBoolean(WakeBus.KEY_ENABLED, false))
+        o.put("running", WakeService.running)
+        o.put("state", WakeBus.state)
+        o.put("detail", WakeBus.detail)
+        o.put("onDevice", WakeBus.onDevice)
+        o.put("microphone", getPermissionState("microphone") == PermissionState.GRANTED)
+        o.put("notifications", notificationsAllowed())
+        o.put("accessibility", UltronAccessibilityService.instance != null)
+        o.put("financialAppInFront", ActionPolicy.isFinancial(ActionPolicy.foregroundPackage))
+        o.put("pendingActions", ActionPolicy.pendingCount())
+        return o
+    }
+
+    // ----------------------------------------------------------- phone control
+
+    @Command
+    fun controlRequest(invoke: Invoke) {
+        val args = invoke.parseArgs(ControlArgs::class.java)
+        val kind = ActionPolicy.Kind.entries.firstOrNull { it.name.equals(args.kind.replace('-', '_'), ignoreCase = true) }
+        if (kind == null) {
+            invoke.reject("Unknown action: ${args.kind}")
+            return
+        }
+        try {
+            val (token, req) = ActionPolicy.request(kind, args.target.trim(), args.text)
+            val ret = JSObject()
+            ret.put("token", token)
+            ret.put("summary", req.summary)
+            ret.put("sensitive", kind.sensitive)
+            invoke.resolve(ret)
+        } catch (e: IllegalArgumentException) {
+            invoke.reject(e.message ?: "Not allowed.")
+        }
+    }
+
+    @Command
+    fun controlPerform(invoke: Invoke) {
+        val args = invoke.parseArgs(PerformArgs::class.java)
+        when (val out = ActionPolicy.perform(activity, args.token, args.confirmed)) {
+            is ActionPolicy.Outcome.Ok -> {
+                val ret = JSObject()
+                ret.put("message", out.message)
+                invoke.resolve(ret)
+            }
+            is ActionPolicy.Outcome.Refused -> invoke.reject(out.reason)
+        }
+    }
+
+    /** Emergency stop: background listening, accessibility control and voice all off. */
+    @Command
+    fun emergencyStop(invoke: Invoke) {
+        main.post {
+            ActionPolicy.emergencyStop(activity)
+            stopAll()
+            invoke.resolve(statusObject())
+        }
+    }
+
+    /** Open the Android screen where the user grants or revokes a permission. */
+    @Command
+    fun openSettings(invoke: Invoke) {
+        val args = invoke.parseArgs(SettingsArgs::class.java)
+        val pkg = activity.packageName
+        val intent = when (args.target) {
+            "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            "notifications" -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+            "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+        }
+        try {
+            activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            invoke.resolve()
+        } catch (e: RuntimeException) {
+            invoke.reject("Could not open Android Settings: ${e.javaClass.simpleName}")
+        }
+    }
+
     // --------------------------------------------------------------- lifecycle
 
     /**
@@ -414,6 +632,8 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         recognizer = null
         ttsGeneration++ // invalidate any init callback still in flight
         releaseTts()
+        WakeBus.eventListener = null
+        WakeBus.appForeground = false
         ttsState = TtsState.FAILED
         super.onDestroy(activity)
     }

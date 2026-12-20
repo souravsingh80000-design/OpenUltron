@@ -73,3 +73,34 @@ describe('phone history (standalone)', () => {
     expect(phone.readLocalHistory()).toEqual([]);
   });
 });
+
+describe('phone cloud settings', () => {
+  it('fresh installs default to NVIDIA Nemotron', async () => {
+    const phone = await import('./phone');
+    const link = phone.loadLink();
+    expect(link.cloudBase).toBe('https://integrate.api.nvidia.com/v1');
+    expect(link.cloudModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+    expect(link.cloudKey).toBe('');
+  });
+
+  it('never overwrites settings the user already saved', async () => {
+    const saved = {
+      address: 'https://pc.example.ts.net',
+      key: 'pair',
+      cloudBase: 'https://openrouter.ai/api/v1',
+      cloudKey: 'saved-key',
+      cloudModel: 'google/gemini-2.5-flash',
+    };
+    storage.setItem('ultron.phone', JSON.stringify(saved));
+    const phone = await import('./phone');
+    expect(phone.loadLink()).toEqual(saved);
+  });
+
+  it('keeps a saved key when only some fields were stored', async () => {
+    storage.setItem('ultron.phone', JSON.stringify({ cloudKey: 'saved-key' }));
+    const phone = await import('./phone');
+    const link = phone.loadLink();
+    expect(link.cloudKey).toBe('saved-key');
+    expect(link.cloudModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+  });
+});

@@ -3,6 +3,9 @@ import type React from 'react';
 import { useNavigate } from 'react-router';
 import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
+import { buildCloudBody, chatUrl, streamCloudChat } from '../lib/cloudChat';
+import { takeWakeCommand } from '../lib/phoneAssistant';
+import { PhoneAssistant, WakePill, useWakeStatus } from '../components/PhoneAssistant';
 import { checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, onPhone, saveLink, speakNative, stopNative, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { isBargeIn, isPastEcho } from '../lib/echo';
@@ -865,9 +868,11 @@ export function UltronPage() {
 
       const body = { model: s.model, messages, temperature: 0.6, max_tokens: s.replyStyle === 'short' ? 300 : 900 };
       const link = loadLink();
-      const routes: Array<[string, object, HeadersInit]> = !isSynced()
-        ? // Standalone phone: the user's own cloud key, straight from the phone.
-          [[`${link.cloudBase.replace(/\/+$/, '')}/chat/completions`, { ...body, model: link.cloudModel }, { Authorization: `Bearer ${link.cloudKey}` }]]
+      // Standalone phone: the user's own cloud key, straight from the phone, with
+      // the provider-aware body (Nemotron thinking off, larger token budget).
+      const standalone = !isSynced();
+      const routes: Array<[string, object, HeadersInit]> = standalone
+        ? [[chatUrl(link.cloudBase), buildCloudBody(link.cloudBase, link.cloudModel, messages, { replyStyle: s.replyStyle }), { Authorization: `Bearer ${link.cloudKey}` }]]
         : onPhone()
           ? [[`${hub()}/v1/chat/completions`, { ...body, model: LOCAL_MODEL }, authHeaders()]] // /omni is the PC's dev proxy only
           : s.model === LOCAL_MODEL
@@ -952,19 +957,35 @@ export function UltronPage() {
           pollRef.current?.(); // "vision mode" and similar commands show at once
         }
       }
-      for (const [url, req, headers] of full ? [] : routes) {
+      let failure = '';
+      const todo = full ? [] : routes;
+      for (const [i, [url, req, headers]] of todo.entries()) {
         try {
-          for await (const { delta } of streamTokens(url, req, abort.signal, headers)) feed(delta);
+          const stream = standalone
+            ? streamCloudChat(url, req as Record<string, unknown>, headers, abort.signal)
+            : streamTokens(url, req, abort.signal, headers);
+          for await (const { delta } of stream) feed(delta);
           break;
         } catch (e) {
           if (runId !== runIdRef.current) return;
           if (full) break; // never splice a reply from two models
+          const why = (e as Error).message || String(e);
+          if (i === todo.length - 1) {
+            // Nothing left to fall back to (always the case on a standalone
+            // phone, which has no local model): show the real error.
+            failure = why;
+            break;
+          }
           // Insert the notice above the (still empty) reply line that deltas fill.
-          const note: Line = { role: 'system', text: `Cloud unavailable, using local model (${(e as Error).message}).` };
+          const note: Line = { role: 'system', text: `Cloud unavailable, using local model (${why}).` };
           setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
         }
       }
-      if (!full && runId === runIdRef.current) {
+      if (!full && failure && runId === runIdRef.current) {
+        historyRef.current.pop(); // the question was not answered: don't send it as context
+        setLog((l) => [...l.slice(0, -1), { role: 'system', text: `No reply: ${failure}` }]);
+        orbBeat('errorAt');
+      } else if (!full && runId === runIdRef.current) {
         // An empty answer means the server heard Ultron's own voice (from this or the
         // desktop app) and dropped it: take the misheard line back out, quietly.
         // (Real failures never come back empty: they say sorry or use the local model.)
@@ -978,7 +999,8 @@ export function UltronPage() {
       if (full) orbBeat('doneAt');
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
-      historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
+      // No empty assistant turns in the context: providers may reject them.
+      if (full) historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
       if (full) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
@@ -1082,6 +1104,30 @@ export function UltronPage() {
     [interrupt, orbBeat, respond, resume],
   );
   heardRef.current = (said) => void handleHeard(said);
+
+  // Android: background listening heard "Ultron" and the user tapped its
+  // notification. Answer what they said, or just start listening.
+  const [wake] = useWakeStatus(onPhone());
+  useEffect(() => {
+    if (!onPhone()) return;
+    const check = () => {
+      if (document.visibilityState !== 'visible') return;
+      takeWakeCommand().then(
+        (cmd) => {
+          if (cmd === null) return;
+          if (cmd) heardRef.current(`Ultron, ${cmd}`);
+          else {
+            phoneEarsRef.current = true;
+            resumeRef.current();
+          }
+        },
+        () => undefined,
+      );
+    };
+    check();
+    document.addEventListener('visibilitychange', check);
+    return () => document.removeEventListener('visibilitychange', check);
+  }, []);
   bargeRef.current = () => {
     interrupt();
     resume();
@@ -1424,6 +1470,7 @@ export function UltronPage() {
           <div className="jv-sub">
             {link === 'pc' ? 'Neural interface · online' : link === 'synced' ? 'Phone · linked to PC' : 'Phone · standalone'}
           </div>
+          {onPhone() && <WakePill status={wake} />}
           <a className="jv-credit" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
             Open Ultron · {REPO}
           </a>
@@ -1966,6 +2013,7 @@ export function UltronPage() {
                     Save and connect ({link === 'synced' ? 'linked' : 'not linked'})
                   </button>
                   <p className="jv-hint">Keys stay on this phone. The cloud key is used only when the PC is out of reach.</p>
+                  <PhoneAssistant />
                 </>
               ) : (
                 <>
@@ -2309,6 +2357,17 @@ const CSS = `
 .jv-swatches button{width:44px;height:44px;border-radius:50%;border:2px solid transparent;background:var(--sw);cursor:pointer;box-shadow:0 0 12px color-mix(in srgb,var(--sw) 50%,transparent)}
 .jv-swatches button.on{border-color:#fff}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
+.jv-wake-pill{display:inline-flex;gap:6px;align-items:center;margin-top:6px;padding:3px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;color:var(--muted)}
+.jv-wake-pill span{color:#ff4d4d}
+.jv-wake-err{color:#ffb4a8;border-color:#ff4d4d}
+.jv-phone-assistant{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+.jv-phone-assistant h3{margin:8px 0 0;font-size:14px}
+.jv-check{display:flex;gap:8px;align-items:center}
+.jv-perms{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:13px}
+.jv-link-btn{background:none;border:none;color:inherit;text-decoration:underline;cursor:pointer;padding:0;font:inherit}
+.jv-actions{display:flex;flex-wrap:wrap;gap:8px}
+.jv-actions .jv-reset{padding:0 14px}
+.jv-danger{border-color:#ff4d4d;color:#ff4d4d}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
 .jv-tour-scrim{justify-content:center;align-items:center;z-index:20;background:rgba(0,0,0,.6)}
 .jv-tour{width:min(560px,calc(100% - 32px));max-height:calc(100% - 48px);overflow-y:auto;gap:12px;padding:24px 28px;font-size:15px;line-height:1.55;color:var(--text)}

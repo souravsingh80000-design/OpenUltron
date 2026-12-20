@@ -12,6 +12,7 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import { authHeaders, isTauri } from './api';
+import { NEMOTRON_MODEL, NVIDIA_BASE } from './cloudChat';
 
 export type PhoneLink = {
   address: string; // https://my-pc.tail1234.ts.net (from Settings on the PC)
@@ -28,9 +29,10 @@ const LOCAL_MAX = 1000;
 const DEFAULTS: PhoneLink = {
   address: '',
   key: '',
-  cloudBase: 'https://openrouter.ai/api/v1',
+  // Fresh installs: NVIDIA Nemotron. Saved settings always win (see loadLink).
+  cloudBase: NVIDIA_BASE,
   cloudKey: '',
-  cloudModel: 'google/gemini-2.5-flash',
+  cloudModel: NEMOTRON_MODEL,
 };
 
 export const onPhone = (): boolean => isTauri() && /Android/i.test(navigator.userAgent);

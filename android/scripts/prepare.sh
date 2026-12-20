@@ -67,9 +67,9 @@ grep -q "targetSdk = $SDK_MAJOR\$" "$APP_GRADLE" ||
 echo "==> app icons"
 tauri icon "$ROOT/frontend/src-tauri/icons/icon.png" >/dev/null
 
-echo "==> native voice plugin"
+echo "==> native code: voice plugin, wake service, phone control"
 mkdir -p "$PKG_DIR"
-cp "$HERE/native/kotlin/VoicePlugin.kt" "$PKG_DIR/VoicePlugin.kt"
+cp "$HERE"/native/kotlin/*.kt "$PKG_DIR/"
 
 echo "==> manifest: microphone permission + speech/TTS service visibility"
 if ! grep -q 'android.permission.RECORD_AUDIO' "$MANIFEST"; then
@@ -78,6 +78,52 @@ if ! grep -q 'android.permission.RECORD_AUDIO' "$MANIFEST"; then
   sed -i '0,/<application/s##<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <queries>\n        <intent><action android:name="android.speech.RecognitionService" /></intent>\n        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>\n    </queries>\n    <application#' "$MANIFEST"
 fi
 grep -q 'android.permission.RECORD_AUDIO' "$MANIFEST" || { echo "manifest patch failed" >&2; exit 1; }
+
+echo "==> manifest: background listening + opt-in phone control"
+# Background listening is a microphone foreground service (Android 14+ needs
+# FOREGROUND_SERVICE_MICROPHONE and a while-in-use start; Android 13+ needs
+# POST_NOTIFICATIONS for its always-visible notification).
+for perm in FOREGROUND_SERVICE FOREGROUND_SERVICE_MICROPHONE POST_NOTIFICATIONS; do
+  if ! grep -q "android.permission.$perm\"" "$MANIFEST"; then
+    sed -i "0,/<application/s##<uses-permission android:name=\"android.permission.$perm\" />\n    <application#" "$MANIFEST"
+  fi
+done
+# "Open <app>" needs to see launchable apps (Android 11+ package visibility),
+# without the restricted QUERY_ALL_PACKAGES permission.
+if ! grep -q 'android.intent.category.LAUNCHER" /></intent>' "$MANIFEST"; then
+  sed -i '0,/<\/queries>/s##    <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>\n    </queries>#' "$MANIFEST"
+fi
+if ! grep -q '\.WakeService"' "$MANIFEST"; then
+  # Not exported. The accessibility service can only be bound by the system
+  # (BIND_ACCESSIBILITY_SERVICE) and is off until the user enables it.
+  sed -i '0,/<\/application>/s##    <service\n            android:name=".WakeService"\n            android:exported="false"\n            android:foregroundServiceType="microphone" />\n        <service\n            android:name=".UltronAccessibilityService"\n            android:exported="true"\n            android:label="@string/ultron_accessibility_label"\n            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">\n            <intent-filter>\n                <action android:name="android.accessibilityservice.AccessibilityService" />\n            </intent-filter>\n            <meta-data\n                android:name="android.accessibilityservice"\n                android:resource="@xml/ultron_accessibility" />\n        </service>\n    </application>#' "$MANIFEST"
+fi
+mkdir -p "$GEN/app/src/main/res/xml" "$GEN/app/src/main/res/values"
+# Window-change events only; no window content, no gestures, no key events.
+cat > "$GEN/app/src/main/res/xml/ultron_accessibility.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="false"
+    android:canPerformGestures="false"
+    android:canRequestFilterKeyEvents="false"
+    android:description="@string/ultron_accessibility_description"
+    android:notificationTimeout="200" />
+XML
+cat > "$GEN/app/src/main/res/values/ultron_strings.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ultron_accessibility_label">Ultron phone control</string>
+    <string name="ultron_accessibility_description">Lets Ultron press Back, Home, Recents and open the notification shade when you confirm it in the Ultron app. It sees only which app is in front, so it can stay away from banking and payment apps. It cannot read what is on your screen, type, tap, or see passwords. It never acts inside banking, payment, wallet or trading apps. Calls and messages are only prepared: you press Call or Send yourself. Turn it off here or with Emergency stop in Ultron.</string>
+</resources>
+XML
+for want in 'android.permission.FOREGROUND_SERVICE_MICROPHONE"' 'android.permission.POST_NOTIFICATIONS"' \
+            'android:foregroundServiceType="microphone"' 'android.permission.BIND_ACCESSIBILITY_SERVICE"' \
+            'android:resource="@xml/ultron_accessibility"' 'android.intent.category.LAUNCHER" /></intent>'; do
+  grep -q "$want" "$MANIFEST" || { echo "manifest patch failed: $want" >&2; exit 1; }
+done
 
 echo "==> manifest: no backup / device transfer of app data"
 # WebView localStorage holds the cloud API key and chat history. allowBackup
