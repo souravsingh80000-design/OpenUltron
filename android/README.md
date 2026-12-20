@@ -36,7 +36,7 @@ Without them each build is signed with a throwaway key. The secrets are only vis
 
 ## Build locally
 
-Needs JDK 17, the Android SDK (platform 37, build-tools 37.0.0) and NDK r30 `30.0.16248370` (`ANDROID_HOME`, `NDK_HOME`), the same versions CI pins, Rust with the `aarch64-linux-android` target, and Node 22 with npm 11.19.
+Needs JDK 17, the Android SDK (`platforms;android-37.0`, `platforms;android-36` for Tauri's library module, `build-tools;37.0.0`) and NDK r30 `30.0.16248370` (`ANDROID_HOME`, `NDK_HOME`), the same versions CI pins, Rust with the `aarch64-linux-android` target, and Node 22 with npm 11.19.
 
 ```bash
 (cd frontend && npm ci && npm run build:tauri)   # build:tauri writes frontend/dist

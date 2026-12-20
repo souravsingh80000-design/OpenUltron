@@ -21,6 +21,31 @@ if [ ! -d "$GEN" ]; then
   "$TAURI" android init --ci
 fi
 
+echo "==> compileSdk: pin the exact SDK platform package"
+# From API 37 on, Google publishes platforms with a minor version
+# (platforms;android-37.0, 37.1, ...); there is no platforms;android-37. The
+# Tauri 2.12 template says `compileSdk = 37`, which older AGP releases look up
+# as "android-37". The explicit form below always means platforms;android-37.0.
+# ANDROID_PLATFORM is shared with the CI workflow, which installs that package.
+PLATFORM="${ANDROID_PLATFORM:-37.0}"
+SDK_MAJOR="${PLATFORM%%.*}"
+SDK_MINOR="${PLATFORM#*.}"
+[ "$SDK_MINOR" != "$PLATFORM" ] || SDK_MINOR=0
+APP_GRADLE="$GEN/app/build.gradle.kts"
+if ! grep -q "compileSdk { version = release($SDK_MAJOR) { minorApiLevel = $SDK_MINOR } }" "$APP_GRADLE"; then
+  tmpl="$(sed -n 's/^ *compileSdk = \([0-9][0-9]*\)$/\1/p' "$APP_GRADLE" | head -n1)"
+  # Never move off the API level Tauri's template was built for without a review.
+  [ "$tmpl" = "$SDK_MAJOR" ] || {
+    echo "Tauri template has compileSdk='${tmpl:-?}', ANDROID_PLATFORM=$PLATFORM: review and update both" >&2
+    exit 1
+  }
+  sed -i "s/^\( *\)compileSdk = $SDK_MAJOR\$/\1compileSdk { version = release($SDK_MAJOR) { minorApiLevel = $SDK_MINOR } }/" "$APP_GRADLE"
+fi
+grep -q "compileSdk { version = release($SDK_MAJOR) { minorApiLevel = $SDK_MINOR } }" "$APP_GRADLE" ||
+  { echo "compileSdk patch failed" >&2; exit 1; }
+grep -q "targetSdk = $SDK_MAJOR\$" "$APP_GRADLE" ||
+  { echo "unexpected targetSdk in $APP_GRADLE (want $SDK_MAJOR)" >&2; exit 1; }
+
 echo "==> app icons"
 "$TAURI" icon "$ROOT/frontend/src-tauri/icons/icon.png" >/dev/null
 

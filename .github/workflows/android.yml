@@ -35,8 +35,13 @@ jobs:
       # on 16 KB-page devices (Android 15+). Rust's aarch64-linux-android target
       # and Tauri 2.12 only need NDK r25+.
       ANDROID_NDK_VERSION: '30.0.16248370'
-      # Match the Tauri 2.12 Android template (compileSdk / targetSdk 37).
-      ANDROID_PLATFORM: '37'
+      # Tauri 2.12's app template targets API 37 (compileSdk / targetSdk 37). From
+      # API 37 Google ships platforms with a minor version: the package is
+      # platforms;android-37.0 (platforms;android-37 does not exist).
+      # prepare.sh reads this same variable to pin compileSdk to 37.0.
+      ANDROID_PLATFORM: '37.0'
+      # Tauri's own tauri-android library module compiles against API 36.
+      ANDROID_LIB_PLATFORM: '36'
       ANDROID_BUILD_TOOLS: '37.0.0'
     steps:
       - uses: actions/checkout@v7
@@ -64,10 +69,17 @@ jobs:
           test -n "$ANDROID_HOME" && test -d "$ANDROID_HOME"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           # Installs only what the runner image lacks; each package is an exact version.
-          for pkg in "ndk;$ANDROID_NDK_VERSION" "platforms;android-$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS"; do
+          for pkg in "ndk;$ANDROID_NDK_VERSION" "platforms;android-$ANDROID_PLATFORM" \
+                     "platforms;android-$ANDROID_LIB_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS"; do
             dir="$ANDROID_HOME/${pkg//;//}"
-            [ -d "$dir" ] || yes | "$sdkmanager" --install "$pkg" >/dev/null
-            test -d "$dir" || { echo "missing $pkg"; exit 1; }
+            if [ ! -d "$dir" ]; then
+              echo "installing $pkg"
+              # `yes` dies of SIGPIPE when sdkmanager exits; under pipefail that
+              # must not fail the step, so success is judged by the directory.
+              { yes 2>/dev/null || true; } | "$sdkmanager" --install "$pkg" > "$RUNNER_TEMP/sdk.log" 2>&1 || true
+            fi
+            test -d "$dir" || { echo "missing $pkg"; tail -n 20 "$RUNNER_TEMP/sdk.log" 2>/dev/null; exit 1; }
+            echo "ok $pkg"
           done
           echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
