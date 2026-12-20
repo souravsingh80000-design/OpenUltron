@@ -1,0 +1,32 @@
+[package]
+name = "ultron-mobile"
+version = "1.0.1"
+description = "Ultron for Android: the voice HUD with native speech and standalone cloud chat"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Kept out of any parent workspace so the desktop crate is never affected.
+[workspace]
+
+[lib]
+name = "ultron_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+# Same minor versions the desktop app locks (tauri 2.12.2 / tauri-build 2.7.2), which
+# match the frontend's @tauri-apps/cli and @tauri-apps/api 2.12.x. The Tauri CLI
+# checks that the crate and npm package versions line up, so keep them in step.
+tauri-build = { version = "~2.7.2", features = [] }
+
+[dependencies]
+tauri = { version = "~2.12.2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

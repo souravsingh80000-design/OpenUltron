@@ -1,0 +1,136 @@
+name: Android APK
+
+# Builds the Ultron Android app (android/) from the shared frontend and
+# uploads an installable arm64 APK as a workflow artifact. Nothing is
+# published or released from here.
+
+on:
+  push:
+    branches: [main, 'android/**']
+    paths:
+      - 'android/**'
+      - 'frontend/**'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'frontend/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # NDK r30 (LTS). r28+ links 16 KB page-aligned .so files by default, needed
+      # on 16 KB-page devices (Android 15+). Rust's aarch64-linux-android target
+      # and Tauri 2.12 only need NDK r25+.
+      ANDROID_NDK_VERSION: '30.0.16248370'
+      # Match the Tauri 2.12 Android template (compileSdk / targetSdk 37).
+      ANDROID_PLATFORM: '37'
+      ANDROID_BUILD_TOOLS: '37.0.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Use the reviewed npm toolchain
+        run: npm install --global npm@11.19.0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: android/src-tauri -> target
+
+      - name: Android SDK, NDK and JDK 17 (pinned)
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_HOME" && test -d "$ANDROID_HOME"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # Installs only what the runner image lacks; each package is an exact version.
+          for pkg in "ndk;$ANDROID_NDK_VERSION" "platforms;android-$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS"; do
+            dir="$ANDROID_HOME/${pkg//;//}"
+            [ -d "$dir" ] || yes | "$sdkmanager" --install "$pkg" >/dev/null
+            test -d "$dir" || { echo "missing $pkg"; exit 1; }
+          done
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          grep -m1 '^Pkg.Revision' "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/source.properties"
+
+      - name: Frontend (shared with desktop)
+        working-directory: frontend
+        run: |
+          npm ci
+          npx vitest run src/lib/phone.history.test.ts
+          npm run build:tauri
+        env:
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+
+      - name: Rust lockfile is current (tauri pinned to the desktop's 2.12 / 2.7)
+        run: cargo fetch --locked --manifest-path android/src-tauri/Cargo.toml --target aarch64-linux-android
+
+      - name: Generate Android project + native voice plugin
+        run: bash android/scripts/prepare.sh
+
+      - name: Build APK (arm64)
+        working-directory: android
+        run: ../frontend/node_modules/.bin/tauri android build --apk --target aarch64
+
+      - name: Sign APK
+        working-directory: android
+        # Signing secrets exist only in this step: never in dependency install,
+        # test or build steps (npm, cargo build scripts, Gradle). Optional:
+        # without them the APK gets a throwaway key (installable, but each
+        # build must be uninstalled first).
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unsigned="$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -n1)"
+          test -n "$unsigned" || { echo "no APK produced"; exit 1; }
+          bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          ks="$RUNNER_TEMP/ultron.keystore"
+          trap 'rm -f "$ks" out/aligned.apk' EXIT
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ks"
+            export KEY_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret: signing with a throwaway key. Uninstall the previous build before installing this one."
+            KS_PASS="$(openssl rand -hex 16)"; echo "::add-mask::$KS_PASS"
+            export KS_PASS KEY_PASS="$KS_PASS" KS_ALIAS=ultron
+            keytool -genkeypair -keystore "$ks" -storepass:env KS_PASS -keypass:env KEY_PASS -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Ultron CI" >/dev/null
+          fi
+          mkdir -p out
+          "$bt/zipalign" -f -p 4 "$unsigned" out/aligned.apk
+          # Passwords are read from the environment, never put on the command line.
+          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --ks-key-alias "$KS_ALIAS" \
+            --out out/ultron-android-arm64.apk out/aligned.apk
+          "$bt/apksigner" verify out/ultron-android-arm64.apk
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ultron-android-arm64
+          path: android/out/ultron-android-arm64.apk
+          if-no-files-found: error
+          retention-days: 14

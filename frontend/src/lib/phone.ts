@@ -23,6 +23,8 @@ export type PhoneLink = {
 
 const LINK = 'ultron.phone';
 const QUEUE = 'ultron.phone.queue';
+const LOCAL = 'ultron.phone.history'; // the phone's own copy, kept across restarts
+const LOCAL_MAX = 1000;
 const DEFAULTS: PhoneLink = {
   address: '',
   key: '',
@@ -76,12 +78,43 @@ export async function checkLink(): Promise<boolean> {
 // ------------------------------------------------------------- shared history
 export type HistoryEntry = { id: string; ts: number; role: 'user' | 'ultron'; text: string; from?: string };
 
-function readQueue(): HistoryEntry[] {
+function readList(key: string): HistoryEntry[] {
   try {
-    return JSON.parse(localStorage.getItem(QUEUE) || '[]');
+    const v = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(v) ? v : [];
   } catch {
     return [];
   }
+}
+
+const readQueue = (): HistoryEntry[] => readList(QUEUE);
+
+/** The phone's on-device history: survives restarts and works with no PC. */
+export function readLocalHistory(): HistoryEntry[] {
+  // Older builds kept standalone chat only in the upload queue: fold it in.
+  const seen = new Set<string>();
+  return [...readList(LOCAL), ...readQueue()]
+    .filter((e) => e && typeof e.text === 'string' && !seen.has(e.id) && seen.add(e.id))
+    .sort((a, b) => a.ts - b.ts)
+    .slice(-LOCAL_MAX);
+}
+
+function appendLocal(entries: HistoryEntry[]): void {
+  try {
+    localStorage.setItem(LOCAL, JSON.stringify([...readLocalHistory(), ...entries].slice(-LOCAL_MAX)));
+  } catch {
+    // Storage full: drop the oldest half and try once more.
+    const keep = readLocalHistory().slice(-LOCAL_MAX / 2);
+    try {
+      localStorage.setItem(LOCAL, JSON.stringify([...keep, ...entries]));
+    } catch {
+      /* give up quietly: chat still works, it just is not remembered */
+    }
+  }
+}
+
+export function clearLocalHistory(): void {
+  localStorage.removeItem(LOCAL);
 }
 
 async function postHistory(entries: HistoryEntry[], headers: Record<string, string>): Promise<boolean> {
@@ -111,18 +144,20 @@ export async function logTurn(user: string, reply: string): Promise<void> {
     { id: id(), ts, role: 'user', text: user, from },
     { id: id(), ts: ts + 0.001, role: 'ultron', text: reply, from },
   ];
+  if (onPhone()) appendLocal(entries);
   if (isSynced() && (await postHistory(entries, authHeaders()))) return;
   if (onPhone()) localStorage.setItem(QUEUE, JSON.stringify([...readQueue(), ...entries].slice(-400)));
 }
 
 export async function fetchHistory(limit = 30): Promise<HistoryEntry[]> {
-  if (!isSynced()) return readQueue().slice(-limit);
+  if (!isSynced()) return readLocalHistory().slice(-limit);
   try {
     const r = await fetch(`${hub()}/v1/ultron/history?limit=${limit}`, { headers: authHeaders() });
-    return r.ok ? ((await r.json()).entries as HistoryEntry[]) : [];
+    if (r.ok) return (await r.json()).entries as HistoryEntry[];
   } catch {
-    return [];
+    /* fall through */
   }
+  return onPhone() ? readLocalHistory().slice(-limit) : [];
 }
 
 // ------------------------------------------------- Android speech in and out

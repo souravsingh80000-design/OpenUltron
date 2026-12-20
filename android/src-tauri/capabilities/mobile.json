@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "Ultron for Android: core IPC plus the native voice plugin",
+  "windows": ["main"],
+  "permissions": ["core:default", "ultronvoice:default"]
+}
